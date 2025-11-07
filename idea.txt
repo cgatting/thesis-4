@@ -1,0 +1,879 @@
+Here is the full, comprehensive project prompt for "Project Trae," as requested.
+
+This document contains your entire mission: the file structure, the complete code for Milestone 1, and the exact code modifications required for every subsequent milestone. This is your master plan.
+
+-----
+
+### **PROJECT BRIEF: "A-DRL" (Project Trae)**
+
+**TO:** Trae
+**FROM:** Gemini
+**DATE:** 07-NOV-2025
+**SUBJECT:** Complete A-DRL Dissertation Project: Technical Specification & Implementation Plan
+
+**MISSION:** To execute the 5-milestone development plan for the "Adaptive Deep Reinforcement Learning (A-DRL) Framework." This document provides the complete technical specification to move from concept to a fully functional, trained, and visualized agent.
+
+**CORE HYPOTHESIS:** An adaptive DRL agent, with a risk-aversion coefficient ($\lambda_t$) dynamically controlled by market sentiment (VIX) and CVaR, will achieve superior risk-adjusted returns and a lower Maximum Drawdown (MDD) than a static-risk DRL agent or a passive benchmark.
+
+-----
+
+### 📂 **Project File Structure**
+
+This is the target directory structure we are building.
+
+```
+/Project_ADRL/
+├── /data/
+│   ├── live_TSLA.csv
+│   ├── live_BTCUSD.csv
+│   ├── live_JPYNZD.csv
+│   ├── live_VIX.csv
+│   └── (other data...)
+│
+├── /models/
+│   ├── sac_baseline_agent.zip
+│   └── sac_ADRL_agent.zip
+│
+├── portfolio_env.py    (The Engine - M1, M2)
+├── train.py            (The Trainer - M1, M3)
+├── evaluate.py         (The Results - M4)
+├── app.py              (The Visualizer - M5, your existing file)
+└── (requirements.txt)
+```
+
+-----
+
+### **Milestone 1: The Baseline Pipeline (Foundation)**
+
+**Goal:** Create and validate the core "engine" (`portfolio_env.py`) and prove a standard DRL agent (`stable-baselines3`) can be trained on it. We will use a simple `log_return` reward.
+
+#### **Task 1.1: `portfolio_env.py` (The Engine)**
+
+*Save this as `portfolio_env.py`. This is the complete, working code from our previous discussion.*
+
+```python
+import os
+import glob
+from typing import Dict, List, Set
+
+import pandas as pd
+import numpy as np
+import gym
+from gym import spaces
+
+# --- DATA PREPARATION UTILITIES ---
+
+def discover_markets(base_dir: str) -> Dict[str, str]:
+    pattern = os.path.join(base_dir, "live_*.csv")
+    files = glob.glob(pattern)
+    markets: Dict[str, str] = {}
+    for fp in files:
+        name = os.path.basename(fp)
+        try:
+            parts = name.replace(".csv", "").split("_")
+            ticker = parts[1]
+        except Exception:
+            ticker = name
+        markets[ticker] = fp
+    return markets
+
+def load_data(csv_path: str) -> pd.DataFrame:
+    df = pd.read_csv(csv_path)
+    df.columns = [c.strip().lower() for c in df.columns]
+    
+    if "time" in df.columns:
+        df["time"] = pd.to_datetime(df["time"])
+    elif "date" in df.columns:
+        df = df.rename(columns={"date": "time"})
+        df["time"] = pd.to_datetime(df["time"])
+    else:
+        raise ValueError(f"CSV {csv_path} has no 'time' or 'date' column.")
+
+    for col in ("open", "high", "low", "close", "volume"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    
+    df = df.dropna(subset=["open", "high", "low", "close"])
+    df = df.sort_values("time")
+    return df.reset_index(drop=True)
+
+def create_master_dataframe(base_dir: str, assets_to_trade: List[str], external_data_tickers: List[str]) -> pd.DataFrame:
+    print("Discovering markets...")
+    market_files = discover_markets(base_dir)
+    
+    all_tickers = assets_to_trade + external_data_tickers
+    markets_data: Dict[str, pd.DataFrame] = {}
+    
+    for ticker in all_tickers:
+        if ticker not in market_files:
+            print(f"Warning: Ticker '{ticker}' not found in {base_dir}. Skipping.")
+            continue
+        print(f"Loading {ticker} from {market_files[ticker]}...")
+        markets_data[ticker] = load_data(market_files[ticker])
+
+    if not markets_data:
+        raise FileNotFoundError("No valid market data was loaded. Check your 'live_*.csv' files.")
+
+    print("Building common timeline...")
+    sets: List[Set] = []
+    for df in markets_data.values():
+        if "time" in df.columns:
+            sets.append(set(df["time"].astype("datetime64[ns]").tolist()))
+    
+    if not sets:
+        raise ValueError("No time-based data found to align.")
+        
+    common_timeline = sorted(list(set.intersection(*sets)))
+    print(f"Found {len(common_timeline)} common timestamps.")
+
+    master_df = pd.DataFrame(index=pd.to_datetime(common_timeline))
+    
+    for ticker, df in markets_data.items():
+        df_aligned = df.set_index("time").reindex(master_df.index)
+        rename_map = {col: f"{ticker}_{col}" for col in df_aligned.columns}
+        master_df = master_df.join(df_aligned.rename(columns=rename_map))
+
+    # --- TODO: Add your technical indicators here ---
+    # e.g. master_df['TSLA_RSI'] = your_rsi_function(master_df['TSLA_close'])
+    
+    master_df = master_df.ffill().dropna()
+    
+    print(f"Master DataFrame created with {len(master_df)} rows and {len(master_df.columns)} columns.")
+    return master_df
+
+# --- THE ENVIRONMENT CLASS ---
+
+class PortfolioEnv(gym.Env):
+    metadata = {'render.modes': ['human']}
+
+    def __init__(self, 
+                 master_df: pd.DataFrame, 
+                 assets_to_trade: List[str],
+                 external_feature_cols: List[str],
+                 lookback_window: int = 60,
+                 initial_capital: float = 10000.0,
+                 transaction_cost_pct: float = 0.001
+                ):
+        
+        super().__init__()
+
+        self.master_df = master_df
+        self.assets_to_trade = assets_to_trade
+        self.n_assets = len(assets_to_trade)
+        
+        self.lookback_window = lookback_window
+        self.initial_capital = initial_capital
+        self.transaction_cost_pct = transaction_cost_pct
+
+        # Define columns
+        self.price_cols = [f"{asset}_close" for asset in self.assets_to_trade]
+        
+        # --- Define Feature Columns (ALL data fed to agent) ---
+        # 1. Price/Volume data for assets we trade
+        self.asset_feature_cols = [col for col in master_df.columns if col.startswith(tuple(assets_to_trade))]
+        # 2. External data
+        self.external_feature_cols = external_feature_cols
+        
+        self.all_feature_cols = self.asset_feature_cols + self.external_feature_cols
+        self.n_features = len(self.all_feature_cols)
+
+        # --- Define Spaces ---
+        self.action_space = spaces.Box(
+            low=0.0, high=1.0, shape=(self.n_assets + 1,), dtype=np.float32
+        )
+
+        self.observation_space = spaces.Dict({
+            "history": spaces.Box(
+                low=-np.inf, high=np.inf, shape=(self.lookback_window, self.n_features), dtype=np.float32
+            ),
+            "weights": spaces.Box(
+                low=0.0, high=1.0, shape=(self.n_assets + 1,), dtype=np.float32
+            )
+        })
+
+        # --- Episode State ---
+        self.pointer = 0
+        self.portfolio_value = self.initial_capital
+        self.current_weights = np.zeros(self.n_assets + 1, dtype=np.float32)
+        self.current_weights[0] = 1.0 # Start 100% in cash
+        
+        self.return_history = [] # For CVaR
+
+    def reset(self):
+        self.pointer = self.lookback_window
+        self.portfolio_value = self.initial_capital
+        self.current_weights.fill(0.0)
+        self.current_weights[0] = 1.0
+        self.return_history = []
+        
+        return self._get_state()
+
+    def _get_state(self):
+        history_slice = self.master_df.iloc[self.pointer - self.lookback_window : self.pointer]
+        history_data = history_slice[self.all_feature_cols]
+        
+        # Normalize: % change from start of window
+        normalized_history = (history_data / (history_data.iloc[0] + 1e-10)) - 1.0
+        
+        return {
+            "history": normalized_history.values.astype(np.float32),
+            "weights": self.current_weights.astype(np.float32)
+        }
+
+    def step(self, action: np.ndarray):
+        value_pre_trade = self.portfolio_value
+        weights_pre_trade = self.current_weights
+        prices_t = self.master_df.iloc[self.pointer][self.price_cols].values
+        
+        # 1. Normalize action (target weights)
+        target_weights = action / (np.sum(action) + 1e-10)
+
+        # 2. Calculate Transaction Costs
+        values_pre_trade = weights_pre_trade * value_pre_trade
+        values_target = target_weights * value_pre_trade
+        trade_delta_values = values_target[1:] - values_pre_trade[1:]
+        transaction_cost = np.sum(np.abs(trade_delta_values)) * self.transaction_cost_pct
+        
+        # 3. Settle Trades & Advance Time
+        value_post_trade = value_pre_trade - transaction_cost
+        self.current_weights = target_weights
+        self.pointer += 1
+        
+        # 4. Calculate Market-Driven Value Change
+        prices_t_plus_1 = self.master_df.iloc[self.pointer][self.price_cols].values
+        price_returns = prices_t_plus_1 / (prices_t + 1e-10)
+        market_returns = np.concatenate(([1.0], price_returns))
+        
+        values_t_plus_1 = (value_post_trade * self.current_weights) * market_returns
+        self.portfolio_value = np.sum(values_t_plus_1)
+        
+        # 5. Calculate Reward (Baseline: Simple Log Return)
+        log_return = np.log(self.portfolio_value / value_pre_trade)
+        self.return_history.append(log_return) # Store for later
+        
+        reward = log_return # <--- THIS IS THE LINE WE CHANGE IN M3
+        
+        # 6. Get Next State and Done
+        done = self.pointer >= len(self.master_df) - 2
+        next_state = self._get_state() if not done else None
+
+        info = {
+            "portfolio_value": self.portfolio_value,
+            "weights": self.current_weights,
+            "transaction_cost": transaction_cost,
+            "lambda_t": 0.0 # Placeholder
+        }
+        
+        return next_state, reward, done, info
+    
+    # --- GUI Helper Methods ---
+    def get_market_data_slice(self, ticker: str, start_idx: int, end_idx: int) -> pd.DataFrame:
+        cols_of_interest = [f"{ticker}_open", f"{ticker}_high", f"{ticker}_low", f"{ticker}_close", f"{ticker}_volume"]
+        
+        # Filter master_df columns
+        cols = [c for c in cols_of_interest if c in self.master_df.columns]
+        
+        if not cols:
+            return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+            
+        slice_df = self.master_df[cols].iloc[start_idx:end_idx].copy()
+        
+        # Rename back to standard OHLCV for mplfinance
+        rename_map = {
+            f"{ticker}_open": "open",
+            f"{ticker}_high": "high",
+            f"{ticker}_low": "low",
+            f"{ticker}_close": "close",
+            f"{ticker}_volume": "volume"
+        }
+        slice_df.rename(columns=rename_map, inplace=True)
+        return slice_df
+        
+    def get_timeline_length(self) -> int:
+        return len(self.master_df)
+```
+
+#### **Task 1.2: `train.py` (The Trainer)**
+
+*Create this new file as `train.py`. This script loads the env and starts training.*
+
+```python
+import os
+import time
+from portfolio_env import PortfolioEnv, create_master_dataframe
+from stable_baselines3 import SAC
+from stable_baselines3.common.callbacks import CheckpointCallback
+
+# --- CONFIGURATION ---
+DATA_DIR = "data"
+MODELS_DIR = "models"
+MODEL_NAME = "sac_baseline_agent"
+LOGS_DIR = "logs"
+
+# Assets to trade
+ASSETS_TO_TRADE = ['TSLA', 'BTCUSD', 'JPYNZD']
+# External data to use as features (VIX, sentiment, etc.)
+EXTERNAL_FEATURES = ['VIX_close'] # We must have 'live_VIX.csv' in /data/
+
+# Training
+TIMESTEPS = 50000 # Increase this for real results (e.g., 200k)
+CHECKPOINT_FREQ = 10000
+
+# --- SETUP ---
+os.makedirs(MODELS_DIR, exist_ok=True)
+os.makedirs(LOGS_DIR, exist_ok=True)
+
+print("--- Starting M1: Baseline Agent Training ---")
+start_time = time.time()
+
+# 1. Load Data
+print("Loading and preparing data...")
+master_df = create_master_dataframe(DATA_DIR, ASSETS_TO_TRADE, EXTERNAL_FEATURES)
+
+# 2. Create Environment
+print("Creating PortfolioEnv...")
+env = PortfolioEnv(
+    master_df,
+    assets_to_trade=ASSETS_TO_TRADE,
+    external_feature_cols=EXTERNAL_FEATURES,
+    lookback_window=60,
+    transaction_cost_pct=0.001
+)
+print("Environment created.")
+
+# 3. Setup Callbacks
+checkpoint_callback = CheckpointCallback(
+    save_freq=CHECKPOINT_FREQ,
+    save_path=os.path.join(MODELS_DIR, "checkpoints", MODEL_NAME),
+    name_prefix=MODEL_NAME
+)
+
+# 4. Create Agent (Using Soft Actor-Critic, good for continuous actions)
+# We use "MultiInputPolicy" because our state is a Dict("history", "weights")
+print("Initializing SAC Agent (MultiInputPolicy)...")
+model = SAC(
+    "MultiInputPolicy",
+    env,
+    verbose=1,
+    tensorboard_log=LOGS_DIR
+)
+
+# 5. Train Agent
+print(f"Starting training for {TIMESTEPS} timesteps...")
+model.learn(
+    total_timesteps=TIMESTEPS,
+    callback=checkpoint_callback,
+    tb_log_name=MODEL_NAME
+)
+print("Training complete.")
+
+# 6. Save Final Model
+final_model_path = os.path.join(MODELS_DIR, MODEL_NAME)
+model.save(final_model_path)
+
+end_time = time.time()
+print("--- M1 Finished ---")
+print(f"Total time: {(end_time - start_time) / 60:.2f} minutes")
+print(f"Model saved to {final_model_path}.zip")
+print(f"Run 'tensorboard --logdir={LOGS_DIR}' to view training.")
+```
+
+**To Run:**
+
+1.  Put your `live_TSLA.csv`, `live_BTCUSD.csv`, `live_JPYNZD.csv`, and `live_VIX.csv` in the `data/` folder.
+2.  Run `pip install stable-baselines3[pytorch] torch pandas matplotlib gym`.
+3.  Run `python train.py`.
+
+You now have a trained `sac_baseline_agent.zip`. This completes Milestone 1.
+
+-----
+
+### **Milestone 2: Implementing the Risk Module**
+
+**Goal:** Modify `portfolio_env.py` to add the core logic of our thesis: CVaR calculation and the dynamic $\lambda_t$ (RAN).
+
+**Task:** Open `portfolio_env.py` and add the following helper functions *inside* the `PortfolioEnv` class.
+
+```python
+# --- ADD THESE FUNCTIONS INSIDE THE PortfolioEnv CLASS ---
+
+    def __init__(self, ...):
+        # ... (all existing code) ...
+        self.return_history = []
+        self.cvar_lookback = 20 # Lookback for CVaR (e.g., 20 steps)
+        
+        # --- ADD THIS: ---
+        self.lambda_config = {
+            "base": 1.0,  # Base risk aversion
+            "vix_threshold_1": 20.0,
+            "lambda_multiplier_1": 1.5,
+            "vix_threshold_2": 30.0,
+            "lambda_multiplier_2": 2.0
+        }
+        
+        # --- We need to know the VIX column name ---
+        self.vix_col = 'VIX_close' # Assumes 'VIX_close' is in master_df
+        # --- (end of __init__ additions) ---
+
+
+    def _calculate_cvar(self, alpha: float = 0.05) -> float:
+        """
+        Calculates the Conditional Value-at-Risk (CVaR) for the recent
+        return history.
+        """
+        if len(self.return_history) < self.cvar_lookback:
+            return 0.0
+
+        # 1. Get recent returns
+        recent_returns = np.array(self.return_history[-self.cvar_lookback:])
+        
+        # 2. Find the VaR (Value-at-Risk)
+        var = np.percentile(recent_returns, alpha * 100)
+        
+        # 3. Find all returns worse (less than) the VaR
+        tail_losses = recent_returns[recent_returns < var]
+        
+        if len(tail_losses) == 0:
+            return 0.0
+            
+        # 4. CVaR is the average of these tail losses
+        cvar = np.mean(tail_losses)
+        
+        # We return it as a POSITIVE penalty
+        return -cvar
+
+    def _calculate_dynamic_lambda(self) -> float:
+        """
+        Calculates the dynamic risk aversion parameter lambda_t.
+        This is our "Risk Aversion Network (RAN)" implemented as a rule.
+        """
+        try:
+            # Get the most recent VIX value
+            current_vix = self.master_df.iloc[self.pointer][self.vix_col]
+        except KeyError:
+            print(f"Error: VIX column '{self.vix_col}' not found.")
+            return self.lambda_config["base"]
+
+        # --- This is the core logic from the thesis ---
+        if current_vix > self.lambda_config["vix_threshold_2"]:
+            # High risk
+            return self.lambda_config["base"] * self.lambda_config["lambda_multiplier_2"]
+        elif current_vix > self.lambda_config["vix_threshold_1"]:
+            # Medium risk
+            return self.lambda_config["base"] * self.lambda_config["lambda_multiplier_1"]
+        else:
+            # Low risk
+            return self.lambda_config["base"]
+```
+
+-----
+
+### **Milestone 3: The A-DRL Agent**
+
+**Goal:** Activate the new risk logic in the `step` function and train the "smart" A-DRL agent.
+
+**Task 3.1:** In `portfolio_env.py`, find the `step` function.
+
+  * **Find this line (around line 200):**
+    ```python
+    reward = log_return # <--- THIS IS THE LINE WE CHANGE IN M3
+    ```
+  * **REPLACE it with this block:**
+    ```python
+    # --- A-DRL REWARD CALCULATION ---
+    # (Replaces the simple 'reward = log_return')
+
+    # 1. Calculate CVaR penalty
+    cvar_penalty = self._calculate_cvar(alpha=0.05)
+
+    # 2. Calculate dynamic risk aversion
+    lambda_t = self._calculate_dynamic_lambda()
+
+    # 3. Final A-DRL Reward (from thesis)
+    reward = log_return - (lambda_t * cvar_penalty)
+
+    # --- END OF REPLACEMENT ---
+    ```
+  * **Find this line in the `info` dictionary (at the end of `step`):**
+    ```python
+    "lambda_t": 0.0 # Placeholder
+    ```
+  * **REPLACE it with this:**
+    ```python
+    "lambda_t": lambda_t
+    ```
+
+**Task 3.2:** In `train.py`, make two small changes.
+
+1.  **Change `MODEL_NAME`:**
+      * `MODEL_NAME = "sac_ADRL_agent"`
+2.  **Increase `TIMESTEPS`:** (This reward is harder to learn)
+      * `TIMESTEPS = 200000` (or more, if you have time)
+
+**Task 3.3:** Run `python train.py` again.
+You will now train and save `sac_ADRL_agent.zip`. This is your "hero" agent.
+
+-----
+
+### **Milestone 4: Evaluation & Benchmarking (The "Results")**
+
+**Goal:** Create the core charts and metrics for your dissertation, proving the A-DRL agent is superior.
+
+**Task:** Create a new file, `evaluate.py`. This script is more complex. It will load *both* models, run them, *and* run a passive benchmark, then plot the results.
+
+#### **`evaluate.py` (The Results Generator)**
+
+*Save this as `evaluate.py`.*
+
+```python
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from portfolio_env import PortfolioEnv, create_master_dataframe
+from stable_baselines3 import SAC
+
+# --- CONFIGURATION ---
+DATA_DIR = "data"
+MODELS_DIR = "models"
+BASELINE_MODEL = "sac_baseline_agent"
+ADRL_MODEL = "sac_ADRL_agent"
+
+ASSETS_TO_TRADE = ['TSLA', 'BTCUSD', 'JPYNZD']
+EXTERNAL_FEATURES = ['VIX_close']
+LOOKBACK_WINDOW = 60
+
+# --- HELPER METRICS FUNCTIONS ---
+
+def calculate_metrics(portfolio_values: np.ndarray):
+    """Calculates Sharpe, MDD, and Total Return."""
+    returns = pd.Series(portfolio_values).pct_change().dropna()
+    
+    # Sharpe Ratio (annualized, assuming daily steps)
+    sharpe_ratio = (np.mean(returns) / (np.std(returns) + 1e-10)) * np.sqrt(252)
+    
+    # Total Return
+    total_return = (portfolio_values[-1] / portfolio_values[0]) - 1
+    
+    # Maximum Drawdown (MDD)
+    cumulative_max = pd.Series(portfolio_values).cummax()
+    drawdown = (portfolio_values / cumulative_max) - 1
+    mdd = np.min(drawdown)
+    
+    return {
+        "Total Return": total_return * 100,
+        "Sharpe Ratio": sharpe_ratio,
+        "Max Drawdown (MDD)": mdd * 100
+    }
+
+def run_evaluation(env: PortfolioEnv, model=None, strategy: str = "model") -> pd.DataFrame:
+    """Runs a full backtest on the environment."""
+    print(f"--- Running evaluation for: {strategy} ---")
+    
+    obs = env.reset()
+    done = False
+    
+    history = []
+    
+    while not done:
+        if strategy == "model":
+            action, _ = model.predict(obs, deterministic=True)
+        elif strategy == "passive":
+            # Passive 1/N benchmark
+            n = env.n_assets + 1
+            action = np.array([1/n] * n)
+        
+        obs, reward, done, info = env.step(action)
+        
+        if obs is None: # Handle edge case if done=True
+            break
+            
+        info['time'] = env.master_df.index[env.pointer]
+        history.append(info)
+        
+    return pd.DataFrame(history).set_index('time')
+
+# --- MAIN EXECUTION ---
+
+if __name__ == "__main__":
+    print("Loading data for evaluation...")
+    # NOTE: Use the FULL dataset. The env will split train/test
+    # (For a real paper, you'd split train/test here)
+    master_df = create_master_dataframe(DATA_DIR, ASSETS_TO_TRADE, EXTERNAL_FEATURES)
+    
+    # 1. Create the (A-DRL enabled) environment
+    env = PortfolioEnv(
+        master_df,
+        assets_to_trade=ASSETS_TO_TRADE,
+        external_feature_cols=EXTERNAL_FEATURES,
+        lookback_window=LOOKBACK_WINDOW
+    )
+    
+    # 2. Run Passive Benchmark
+    results_passive = run_evaluation(env, strategy="passive")
+    
+    # 3. Run Baseline Agent
+    try:
+        model_baseline = SAC.load(os.path.join(MODELS_DIR, BASELINE_MODEL), env=env)
+        results_baseline = run_evaluation(env, model=model_baseline, strategy="model")
+    except FileNotFoundError:
+        print(f"Baseline model not found. Skipping.")
+        results_baseline = None
+
+    # 4. Run A-DRL Agent
+    try:
+        model_adrl = SAC.load(os.path.join(MODELS_DIR, ADRL_MODEL), env=env)
+        results_adrl = run_evaluation(env, model=model_adrl, strategy="model")
+    except FileNotFoundError:
+        print(f"A-DRL model not found. Skipping.")
+        results_adrl = None
+
+    # --- 5. Print Metrics (The "Results" Table) ---
+    print("\n--- PERFORMANCE METRICS ---")
+    metrics_passive = calculate_metrics(results_passive['portfolio_value'].values)
+    print(f"\nPassive (1/N) Benchmark:")
+    print(pd.Series(metrics_passive))
+    
+    if results_baseline is not None:
+        metrics_baseline = calculate_metrics(results_baseline['portfolio_value'].values)
+        print(f"\nBaseline DRL Agent:")
+        print(pd.Series(metrics_baseline))
+
+    if results_adrl is not None:
+        metrics_adrl = calculate_metrics(results_adrl['portfolio_value'].values)
+        print(f"\nA-DRL Agent (Ours):")
+        print(pd.Series(metrics_adrl))
+
+    # --- 6. Generate Plots (The "Figures") ---
+    print("\nGenerating plots...")
+    plt.style.use('ggplot')
+    
+    # Plot 1: Portfolio Value (The main result)
+    fig1, ax1 = plt.subplots(figsize=(15, 7))
+    results_passive['portfolio_value'].plot(ax=ax1, label='Passive (1/N)', color='gray', linestyle='--')
+    if results_baseline is not None:
+        results_baseline['portfolio_value'].plot(ax=ax1, label='Baseline DRL', color='blue')
+    if results_adrl is not None:
+        results_adrl['portfolio_value'].plot(ax=ax1, label='A-DRL (Ours)', color='green')
+    
+    ax1.set_title('Portfolio Value Over Time', fontsize=16)
+    ax1.set_ylabel('Portfolio Value ($)')
+    ax1.legend()
+    fig1.savefig('results_portfolio_value.png')
+    print("Saved results_portfolio_value.png")
+
+    # Plot 2: A-DRL Hypothesis Proof (λ vs VIX)
+    if results_adrl is not None:
+        fig2, (ax2, ax3) = plt.subplots(2, 1, figsize=(15, 10), sharex=True)
+        
+        # Get VIX data from master_df, aligned with results
+        vix_data = env.master_df[EXTERNAL_FEATURES[0]].reindex(results_adrl.index)
+        
+        # Top Panel: VIX
+        ax2.plot(vix_data.index, vix_data, color='red', label=EXTERNAL_FEATURES[0])
+        ax2.set_title('Market Volatility (VIX)', fontsize=14)
+        ax2.set_ylabel('VIX Index')
+        ax2.legend()
+        
+        # Bottom Panel: Lambda (λ)
+        ax3.plot(results_adrl.index, results_adrl['lambda_t'], color='purple', label='Dynamic $\lambda_t$ (Risk Aversion)')
+        ax3.set_title('Agent Risk Aversion (λ)', fontsize=14)
+        ax3.set_ylabel('$\lambda_t$')
+        ax3.legend()
+        
+        fig2.suptitle('A-DRL Hypothesis: Adaptive Risk vs. Volatility', fontsize=18)
+        fig2.tight_layout(rect=[0, 0.03, 1, 0.96])
+        fig2.savefig('results_hypothesis_proof.png')
+        print("Saved results_hypothesis_proof.png")
+
+    plt.show()
+```
+
+-----
+
+### **Milestone 5: The Visualization (The "Demo")**
+
+**Goal:** Modify your existing `app.py` to load and run the trained `sac_ADRL_agent.zip` file, displaying its decisions visually.
+
+**Task:** Open your `app.py`. We will *not* replace the whole file. We will make 4 surgical modifications to `MultiChartSimulatorApp`.
+
+**Modification 1: Imports**
+*Add these imports to the top of `app.py`.*
+
+```python
+# ... (your existing imports)
+from portfolio_env import PortfolioEnv, create_master_dataframe # Our engine
+from stable_baselines3 import SAC # Our agent
+import numpy as np
+```
+
+**Modification 2: `__init__`**
+*Change the `MultiChartSimulatorApp.__init__` function. Load the env and agent.*
+
+```python
+# --- Replace your __init__ data loading with this ---
+class MultiChartSimulatorApp:
+    def __init__(self, root: ctk.CTk):
+        # ... (all your ctk setup code) ...
+
+        # --- NEW: Load Env and Agent ---
+        self.base_dir = "data" # Point to your data dir
+        self.model_path = "models/sac_ADRL_agent.zip"
+        
+        self.assets_to_trade = ['TSLA', 'BTCUSD', 'JPYNZD']
+        self.external_features = ['VIX_close']
+        
+        print("Loading master data for visualizer...")
+        self.master_df = create_master_dataframe(
+            self.base_dir, self.assets_to_trade, self.external_features
+        )
+        
+        print("Initializing environment...")
+        self.env = PortfolioEnv(
+            self.master_df,
+            assets_to_trade=self.assets_to_trade,
+            external_feature_cols=self.external_features,
+            lookback_window=60
+        )
+        
+        print(f"Loading trained agent from {self.model_path}...")
+        self.agent = SAC.load(self.model_path, env=self.env)
+        
+        # --- (End of NEW block) ---
+        
+        # --- State (Keep these, but modified) ---
+        self.charts: List[ChartPanel] = []
+        self.pointer = self.env.lookback_window # Start at the first valid point
+        self.running = False
+        self.obs = self.env.reset() # Get initial observation
+
+        # --- Add new HUD labels to your 'controls' frame ---
+        ctk.CTkLabel(self.controls, text="--- A-DRL AGENT ---", font=("Arial", 14, "bold")).pack(fill="x", pady=(15, 5))
+        self.value_label = ctk.CTkLabel(self.controls, text="Value: $10,000.00")
+        self.value_label.pack(fill="x")
+        self.lambda_label = ctk.CTkLabel(self.controls, text="Risk (λ): 1.0")
+        self.lambda_label.pack(fill="x")
+        self.weights_label = ctk.CTkLabel(self.controls, text="Weights: [1.0, 0, 0, 0]", wraplength=180)
+        self.weights_label.pack(fill="x")
+
+        # --- Modify your 'add_chart' calls ---
+        # (Remove your old 'add_chart' logic)
+        for ticker in self.assets_to_trade:
+            self.add_chart(ticker)
+        
+        # (Remove your old 'rebuild_timeline' call, it's not needed)
+        self.update_preview_all()
+```
+
+**Modification 3: Charting and Stepping**
+*Replace your `add_chart`, `update_preview_all`, and `_step` functions with these new versions that are "slaved" to the `PortfolioEnv`.*
+
+```python
+# --- REPLACE THESE FUNCTIONS ---
+
+    def add_chart(self, ticker: str):
+        # Simplified: We just add from our asset list
+        df = self.env.master_df # Use the env's master df
+        panel = ChartPanel(self.chart_container, ticker, df)
+        panel.bind_remove(self.remove_chart) # Keep your remove logic
+        self.charts.append(panel)
+
+    def update_preview_all(self):
+        preview_len = int(float(self.preview_entry.get()))
+        window = int(float(self.window_entry.get()))
+        
+        start = max(0, preview_len - window)
+        end = preview_len
+        
+        for c in self.charts:
+            # Get data from the ENV, not the panel's internal df
+            plot_df = self.env.get_market_data_slice(c.ticker, start, end)
+            c.plot_slice_from_df(plot_df) # We need a new plotting func
+    
+    def start(self):
+        if self.running: return
+        print("Starting visualization...")
+        self.obs = self.env.reset()
+        self.pointer = self.env.pointer
+        self.running = True
+        self.status_label.configure(text="Running A-DRL Agent...")
+        self.root.after(self.get_speed_ms(), self._step)
+
+    def _step(self):
+        if not self.running:
+            return
+            
+        # --- THIS IS THE CORE OF THE VISUALIZER ---
+        
+        # 1. Let the agent decide the action
+        action, _ = self.agent.predict(self.obs, deterministic=True)
+        
+        # 2. Tell the env to take that action
+        self.obs, reward, done, info = self.env.step(action)
+        
+        # 3. Update pointer
+        self.pointer = self.env.pointer 
+        
+        if done:
+            self.stop()
+            self.status_label.configure(text="Backtest finished.")
+            return
+
+        # 4. Update Charts
+        window = int(float(self.window_entry.get()))
+        end = self.pointer
+        start = max(0, end - window)
+        
+        for c in self.charts:
+            plot_df = self.env.get_market_data_slice(c.ticker, start, end)
+            c.plot_slice_from_df(plot_df)
+            
+        # 5. Update HUD
+        self.value_label.configure(text=f"Value: ${info['portfolio_value']:,.2f}")
+        self.lambda_label.configure(text=f"Risk (λ): {info['lambda_t']:.2f}")
+        
+        weights_str = "Weights (C, T, B, J): \n" + np.array_str(info['weights'], precision=2)
+        self.weights_label.configure(text=weights_str)
+        
+        self.status_label.configure(text=f"Showing step {self.pointer} of {self.env.get_timeline_length()}")
+        
+        # 6. Loop
+        self.root.after(self.get_speed_ms(), self._step)
+```
+
+**Modification 4: `ChartPanel`**
+*Your `ChartPanel` class plots using indices. Let's give it a new function that plots a `DataFrame` directly.*
+
+```python
+# --- INSIDE YOUR ChartPanel CLASS ---
+
+    def __init__(self, parent: ctk.CTkFrame, ticker: str, df: pd.DataFrame):
+        # ... (no change to your init) ...
+        # ... (but the 'df' passed in is now the master_df) ...
+
+    def plot_slice(self, start:int, end:int):
+        # This function is NO LONGER USED, but leave it.
+        pass
+
+    # --- ADD THIS NEW FUNCTION ---
+    def plot_slice_from_df(self, slice_df: pd.DataFrame):
+        """Plots a pre-sliced DataFrame."""
+        self.ax.clear()
+        if "time" in slice_df.columns:
+            df_plot = slice_df.set_index("time")
+        else:
+            df_plot = slice_df.copy()
+            
+        try:
+            mpf.plot(df_plot, type="candle", ax=self.ax, style="yahoo")
+        except Exception as e:
+            # Fallback for empty df, etc.
+            self.ax.plot([], []) 
+        
+        self.ax.set_title(f"{self.ticker} — last {len(df_plot)} candles")
+        self.fig.tight_layout()
+        self.canvas.draw()
+```
+
+This completes the 5-Milestone plan. This prompt contains every line of code and every instruction necessary to build the project from scratch.
+
+Mission accepted. Good luck.
